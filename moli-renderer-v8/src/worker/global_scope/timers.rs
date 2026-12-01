@@ -46,7 +46,7 @@ pub(super) fn worker_set_timeout_callback<'s>(
             .collect();
 
         let timer_info = TimerInfo {
-            id: timer_id,
+            id: WorkerTimerId::Timer(timer_id),
             callback,
             delay_ms,
             is_interval: false,
@@ -93,7 +93,7 @@ pub(super) fn worker_set_interval_callback<'s>(
             .collect();
 
         let timer_info = TimerInfo {
-            id: timer_id,
+            id: WorkerTimerId::Timer(timer_id),
             callback,
             delay_ms,
             is_interval: true,
@@ -247,7 +247,7 @@ pub(super) fn worker_request_animation_frame_callback<'s>(
     };
     let target_timestamp = monotonic_unix_epoch_millis() + 16.0;
     let timer_info = TimerInfo {
-        id: timer_id,
+        id: WorkerTimerId::Timer(timer_id),
         callback: WorkerTimerCallback::webidl_animation_frame(
             scope,
             parsed.callback,
@@ -294,10 +294,28 @@ pub(super) struct WorkerGlobalTimerOperationsDeclaration {
     queue_microtask: (),
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(in crate::worker) enum WorkerTimerId {
+    Timer(u32),
+    Prioritized(u32),
+}
+
+impl WorkerTimerId {
+    pub(in crate::worker) fn is_prioritized(self) -> bool {
+        matches!(self, Self::Prioritized(_))
+    }
+
+    pub(in crate::worker) fn sequence(self) -> u32 {
+        match self {
+            Self::Timer(id) | Self::Prioritized(id) => id,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(in crate::worker) struct WorkerIsolateTimerQueues {
     pending: Rc<RefCell<Vec<TimerInfo>>>,
-    cancelled: Rc<RefCell<Vec<u32>>>,
+    cancelled: Rc<RefCell<Vec<WorkerTimerId>>>,
 }
 
 impl WorkerIsolateTimerQueues {
@@ -306,21 +324,35 @@ impl WorkerIsolateTimerQueues {
     }
 
     pub(in crate::worker) fn clear_pending_and_active(&self, timer_id: u32) {
-        self.pending
-            .borrow_mut()
-            .retain(|timer| timer.id != timer_id);
-        self.cancel_active(timer_id);
+        self.cancel_timer(WorkerTimerId::Timer(timer_id));
     }
 
     pub(in crate::worker) fn cancel_active(&self, timer_id: u32) {
+        self.cancelled
+            .borrow_mut()
+            .push(WorkerTimerId::Timer(timer_id));
+    }
+
+    fn cancel_timer(&self, timer_id: WorkerTimerId) {
+        self.pending
+            .borrow_mut()
+            .retain(|timer| timer.id != timer_id);
         self.cancelled.borrow_mut().push(timer_id);
+    }
+
+    pub(in crate::worker) fn has_prioritized_updates(&self) -> bool {
+        self.pending
+            .borrow()
+            .iter()
+            .any(|timer| timer.id.is_prioritized())
+            || self.cancelled.borrow().iter().any(|id| id.is_prioritized())
     }
 
     pub(in crate::worker) fn drain_pending(&self) -> Vec<TimerInfo> {
         self.pending.borrow_mut().drain(..).collect()
     }
 
-    pub(in crate::worker) fn drain_cancelled(&self) -> Vec<u32> {
+    pub(in crate::worker) fn drain_cancelled(&self) -> Vec<WorkerTimerId> {
         self.cancelled.borrow_mut().drain(..).collect()
     }
 }
@@ -332,9 +364,43 @@ pub(in crate::worker) fn worker_isolate_timer_queues(
 }
 
 pub(in crate::worker) struct TimerInfo {
-    pub(in crate::worker) id: u32,
+    pub(in crate::worker) id: WorkerTimerId,
     pub(in crate::worker) callback: crate::worker::timer_callback::WorkerTimerCallback,
     pub(in crate::worker) delay_ms: u64,
     pub(in crate::worker) is_interval: bool,
     pub(in crate::worker) extra_args: Vec<v8::Global<v8::Value>>,
+}
+
+pub(crate) fn queue_prioritized_worker_task(
+    scope: &mut v8::PinScope<'_, '_>,
+    task: crate::scheduling::ScheduledTask,
+    delay_ms: u64,
+) -> Option<moli_time::TimerId> {
+    let timers = worker_isolate_timer_queues(scope)?;
+    let state = get_worker_state(scope)?;
+    let mut state = state.borrow_mut();
+    state.next_timer_id = state
+        .next_timer_id
+        .checked_add(1)
+        .expect("worker timer id space exhausted");
+    let id = moli_time::TimerId::new(state.next_timer_id)?;
+    timers.push_pending(TimerInfo {
+        id: WorkerTimerId::Prioritized(id.get()),
+        callback: crate::worker::timer_callback::WorkerTimerCallback::prioritized(task),
+        delay_ms,
+        is_interval: false,
+        extra_args: Vec::new(),
+    });
+    Some(id)
+}
+
+pub(crate) fn cancel_prioritized_worker_task(
+    scope: &mut v8::PinScope<'_, '_>,
+    id: moli_time::TimerId,
+) -> bool {
+    let Some(timers) = worker_isolate_timer_queues(scope) else {
+        return false;
+    };
+    timers.cancel_timer(WorkerTimerId::Prioritized(id.get()));
+    true
 }

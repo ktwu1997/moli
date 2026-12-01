@@ -3670,7 +3670,7 @@ pub(super) fn fire_timer_callback(
         WorkerTimerCallbackOutcome::Returned => None,
         WorkerTimerCallbackOutcome::Threw(report) => {
             trace!(
-                timer_id = timer.id,
+                timer_id = ?timer.id,
                 message = report.summary.as_str(),
                 "timer callback error"
             );

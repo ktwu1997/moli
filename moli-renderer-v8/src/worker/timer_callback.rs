@@ -12,6 +12,7 @@ use moli_webidl_callback::WebIdlCallbackFunction;
 
 use crate::{
     exception_reporting::{V8ExceptionReport, build_event_handler_exception_report},
+    scheduling::{ScheduledTask, TaskPriority},
     webidl_callback_execution::{PreparedWebIdlCallbackExecution, WebIdlCallbackExecutionOutcome},
 };
 
@@ -20,6 +21,10 @@ pub(super) struct WorkerTimerCallback {
 }
 
 enum WorkerTimerCallbackStorage {
+    Prioritized {
+        task: Box<ScheduledTask>,
+        queued_at: tokio::time::Instant,
+    },
     BrowserFunction {
         callback: v8::Global<v8::Function>,
         context: v8::Global<v8::Context>,
@@ -43,6 +48,29 @@ pub(super) enum WorkerTimerCallbackOutcome {
 }
 
 impl WorkerTimerCallback {
+    pub(super) fn prioritized(task: ScheduledTask) -> Self {
+        Self {
+            storage: WorkerTimerCallbackStorage::Prioritized {
+                task: Box::new(task),
+                queued_at: tokio::time::Instant::now(),
+            },
+        }
+    }
+
+    pub(super) fn scheduling_rank(&self) -> Option<(TaskPriority, bool)> {
+        match &self.storage {
+            WorkerTimerCallbackStorage::Prioritized { task, .. } => Some(task.rank()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn queued_at(&self) -> Option<tokio::time::Instant> {
+        match &self.storage {
+            WorkerTimerCallbackStorage::Prioritized { queued_at, .. } => Some(*queued_at),
+            _ => None,
+        }
+    }
+
     pub(super) fn browser_function(
         scope: &mut v8::PinScope<'_, '_>,
         callback: v8::Local<'_, v8::Function>,
@@ -87,6 +115,7 @@ impl WorkerTimerCallback {
         scope: &mut v8::PinScope<'s, '_, ()>,
     ) -> v8::Local<'s, v8::Context> {
         match &self.storage {
+            WorkerTimerCallbackStorage::Prioritized { task, .. } => task.context(scope),
             WorkerTimerCallbackStorage::BrowserFunction { context, .. } => {
                 v8::Local::new(scope, context)
             }
@@ -102,6 +131,10 @@ impl WorkerTimerCallback {
         extra_args: &[v8::Global<v8::Value>],
     ) -> WorkerTimerCallbackOutcome {
         match &self.storage {
+            WorkerTimerCallbackStorage::Prioritized { task, .. } => {
+                task.dispatch(scope, None);
+                WorkerTimerCallbackOutcome::Returned
+            }
             WorkerTimerCallbackStorage::BrowserFunction { callback, .. } => {
                 let callback = v8::Local::new(scope, callback);
                 let global = scope.get_current_context().global(scope);

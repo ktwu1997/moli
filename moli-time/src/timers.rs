@@ -105,17 +105,29 @@ impl<T> TimerScheduler<T> {
         false
     }
 
+    /// Cancel a pending task and release its payload immediately.
+    pub fn remove_pending(&mut self, id: TimerId) -> bool {
+        if !self.active.remove(&id) {
+            return false;
+        }
+        self.pending.retain(|timer| timer.id != id);
+        true
+    }
+
     pub fn cancel_matching<F>(&mut self, mut predicate: F) -> usize
     where
         F: FnMut(&T) -> bool,
     {
         let mut cancelled = 0;
-        for timer in &self.pending {
+        self.pending.retain(|timer| {
             if self.active.contains(&timer.id) && predicate(&timer.payload) {
                 self.active.remove(&timer.id);
                 cancelled += 1;
+                false
+            } else {
+                true
             }
-        }
+        });
         cancelled
     }
 
@@ -158,12 +170,22 @@ impl<T> TimerScheduler<T> {
     pub fn take_next_ready_matching<F>(
         &mut self,
         now: Instant,
-        predicate: F,
+        mut predicate: F,
     ) -> Option<ReadyTimer<T>>
     where
         F: FnMut(&T) -> bool,
     {
-        let selected = self.next_ready_matching_timer(now, predicate)?;
+        self.take_next_ready_ranked(now, |payload| predicate(payload).then_some(()))
+    }
+
+    /// Select the highest-ranked eligible task, then use deadline and FIFO.
+    /// Compute its rank when selecting so pending tasks can change priority.
+    pub fn take_next_ready_ranked<K: Ord>(
+        &mut self,
+        now: Instant,
+        rank: impl FnMut(&T) -> Option<K>,
+    ) -> Option<ReadyTimer<T>> {
+        let selected = self.next_ready_ranked_timer(now, rank)?;
         let selected_id = selected.id;
         let selected_sequence = selected.sequence;
 
@@ -298,22 +320,29 @@ impl<T> TimerScheduler<T> {
     where
         F: FnMut(&T) -> bool,
     {
-        let mut selected = None;
+        self.next_ready_ranked_timer(now, |payload| predicate(payload).then_some(()))
+    }
+
+    fn next_ready_ranked_timer<K: Ord>(
+        &self,
+        now: Instant,
+        mut rank: impl FnMut(&T) -> Option<K>,
+    ) -> Option<&ScheduledTimer<T>> {
+        let mut selected: Option<(&ScheduledTimer<T>, K)> = None;
         for timer in &self.pending {
-            if !self.active.contains(&timer.id) {
+            if !self.active.contains(&timer.id) || !timer.is_ready_at(now) {
                 continue;
             }
-            if !timer.is_ready_at(now) {
+            let Some(rank) = rank(&timer.payload) else {
                 continue;
-            }
-            if predicate(&timer.payload)
-                && selected.is_none_or(|current| timer_precedes(timer, current))
-            {
-                selected = Some(timer);
+            };
+            if selected.as_ref().is_none_or(|(current, current_rank)| {
+                rank > *current_rank || (rank == *current_rank && timer_precedes(timer, current))
+            }) {
+                selected = Some((timer, rank));
             }
         }
-
-        selected
+        selected.map(|(timer, _)| timer)
     }
 }
 

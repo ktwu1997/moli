@@ -216,4 +216,7 @@ pub(crate) use state::{
     worker_service_worker_control_state, worker_storage_key, worker_storage_partition_identity,
     worker_termination_requested,
 };
-pub(super) use timers::{TimerInfo, WorkerIsolateTimerQueues, worker_isolate_timer_queues};
+pub(super) use timers::{
+    TimerInfo, WorkerIsolateTimerQueues, WorkerTimerId, worker_isolate_timer_queues,
+};
+pub(crate) use timers::{cancel_prioritized_worker_task, queue_prioritized_worker_task};

@@ -71,12 +71,13 @@ use runtime_inspector::WorkerRuntimeInspector;
 
 use super::global_scope::{
     WorkerFetchEvent, WorkerGlobalState, WorkerIsolateTimerQueues, WorkerOpfsCompletion,
-    WorkerWebCryptoCompletion, WorkerXhrCompletion, close_worker_owned_broadcast_channels,
-    close_worker_owned_message_ports, close_worker_owned_nested_workers,
-    dispatch_nested_worker_event, dispatch_worker_csp_violation_event,
-    dispatch_worker_websocket_event, drain_service_worker_client_focus_result,
-    drain_service_worker_client_navigate_result, drain_service_worker_client_query_result,
-    drain_service_worker_clients_open_window_result, drain_service_worker_get_notifications_result,
+    WorkerTimerId, WorkerWebCryptoCompletion, WorkerXhrCompletion,
+    close_worker_owned_broadcast_channels, close_worker_owned_message_ports,
+    close_worker_owned_nested_workers, dispatch_nested_worker_event,
+    dispatch_worker_csp_violation_event, dispatch_worker_websocket_event,
+    drain_service_worker_client_focus_result, drain_service_worker_client_navigate_result,
+    drain_service_worker_client_query_result, drain_service_worker_clients_open_window_result,
+    drain_service_worker_get_notifications_result,
     drain_service_worker_periodic_sync_get_tags_result,
     drain_service_worker_periodic_sync_registration_result,
     drain_service_worker_periodic_sync_unregistration_result,
@@ -587,12 +588,36 @@ mod worker_script_kind_tests {
 }
 
 pub(super) struct ActiveTimer {
-    id: u32,
+    id: WorkerTimerId,
     callback: super::timer_callback::WorkerTimerCallback,
     delay: Duration,
     is_interval: bool,
     extra_args: Vec<v8::Global<v8::Value>>,
     next_fire: tokio::time::Instant,
+}
+
+fn update_worker_timers(queues: &WorkerIsolateTimerQueues, active: &mut Vec<ActiveTimer>) {
+    for timer in queues.drain_pending() {
+        let delay = Duration::from_millis(timer.delay_ms);
+        let queued_at = timer
+            .callback
+            .queued_at()
+            .unwrap_or_else(tokio::time::Instant::now);
+        active.push(ActiveTimer {
+            id: timer.id,
+            callback: timer.callback,
+            delay,
+            is_interval: timer.is_interval,
+            extra_args: timer.extra_args,
+            next_fire: queued_at + delay,
+        });
+    }
+
+    let cancelled = queues.drain_cancelled();
+    if !cancelled.is_empty() {
+        let cancelled: std::collections::HashSet<_> = cancelled.into_iter().collect();
+        active.retain(|timer| !cancelled.contains(&timer.id));
+    }
 }
 
 fn worker_has_pending_async(state: &Rc<RefCell<WorkerGlobalState>>) -> bool {
@@ -1962,30 +1987,7 @@ async fn worker_main(
             break;
         }
 
-        // Collect newly registered timers from JS.
-        {
-            for timer in worker_timer_queues.drain_pending() {
-                let delay = Duration::from_millis(timer.delay_ms);
-                active_timers.push(ActiveTimer {
-                    id: timer.id,
-                    callback: timer.callback,
-                    delay,
-                    is_interval: timer.is_interval,
-                    extra_args: timer.extra_args,
-                    next_fire: tokio::time::Instant::now() + delay,
-                });
-            }
-        }
-
-        // Remove cancelled timers.
-        {
-            let cancelled_timers = worker_timer_queues.drain_cancelled();
-            if !cancelled_timers.is_empty() {
-                let cancelled: std::collections::HashSet<u32> =
-                    cancelled_timers.into_iter().collect();
-                active_timers.retain(|t| !cancelled.contains(&t.id));
-            }
-        }
+        update_worker_timers(&worker_timer_queues, &mut active_timers);
 
         // Find the nearest timer deadline.
         let nearest_timer = active_timers.iter().map(|t| t.next_fire).min();
@@ -3179,7 +3181,13 @@ async fn worker_main(
             }
         }
 
-        // Fire any timers that are ready.
+        // A message or another task can enqueue or cancel work before timer selection.
+        if worker_timer_queues.has_prioritized_updates()
+            || active_timers.iter().any(|timer| timer.id.is_prioritized())
+        {
+            update_worker_timers(&worker_timer_queues, &mut active_timers);
+        }
+
         let now = tokio::time::Instant::now();
         let mut fired_ids: Vec<usize> = Vec::new();
         for (i, timer) in active_timers.iter().enumerate() {
@@ -3187,10 +3195,28 @@ async fn worker_main(
                 fired_ids.push(i);
             }
         }
-        fired_ids.sort_by_key(|&idx| (active_timers[idx].next_fire, active_timers[idx].id));
-
-        // Fire ready callbacks by deadline. Under load, multiple worker timers
-        // can become ready before this loop wakes.
+        if fired_ids
+            .iter()
+            .any(|&idx| active_timers[idx].id.is_prioritized())
+        {
+            // Reconsider pending work after each callback and microtask checkpoint:
+            // a yield continuation or priority change can supersede a ready task.
+            fired_ids.sort_by_key(|&idx| {
+                let timer = &active_timers[idx];
+                (
+                    std::cmp::Reverse(timer.callback.scheduling_rank().unwrap_or_default()),
+                    timer.next_fire,
+                    timer.id.sequence(),
+                )
+            });
+            fired_ids.truncate(1);
+        } else {
+            fired_ids.sort_by_key(|&idx| {
+                let timer = &active_timers[idx];
+                (timer.next_fire, timer.id.sequence())
+            });
+        }
+        let mut fired_count = 0;
         for &idx in &fired_ids {
             let timer = &active_timers[idx];
             fire_timer_callback(
@@ -3199,7 +3225,12 @@ async fn worker_main(
                 &parent_tx,
                 &script_url,
             );
+            fired_count += 1;
+            if worker_timer_queues.has_prioritized_updates() {
+                break;
+            }
         }
+        fired_ids.truncate(fired_count);
         if !fired_ids.is_empty() {
             drain_worker_dynamic_module_imports_for_context(
                 worker_isolate.worker_isolate_mut(),
