@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use std::sync::Arc;
 
 use crate::conn::{
     CdpConnection, NavigationLoadOutcome, PendingFetchNavigation,
@@ -410,14 +409,6 @@ fn prepare_request_executor(
     auth: Option<SubresourceAuthCredentials>,
 ) -> Result<NavigationInterception> {
     if let Some(mut interception) = pending.interception.take() {
-        interception.apply_request_override(
-            pending.navigation.requested_url.clone(),
-            pending.navigation.request_method.clone(),
-            pending.navigation.request_headers.clone(),
-            pending.navigation.clone_request_body_bytes(),
-            pending.navigation.request_body.as_deref().map(Arc::from),
-            pending.navigation.redirect_headers.clone(),
-        );
         if let Some(auth) = auth {
             interception.request_mut().set_auth(Some(auth.into()));
         }
@@ -515,13 +506,8 @@ pub(crate) fn prepare_navigation_redirect(
         redirect,
         &completed_observations,
     );
-    pending.navigation.requested_url = hop.url.clone();
-    pending.navigation.request_method = hop.method.clone();
-    pending.navigation.request_headers = hop.request_headers.clone();
-    pending.navigation.request_body_bytes = hop.body.clone();
-    pending.navigation.request_body = hop.body_text().map(|text| text.into_owned());
+    pending.navigation.update_request_snapshot(hop);
     pending.navigation.redirect_chain = hop.redirect_chain().to_vec();
-    pending.navigation.redirect_headers = None;
     pending.request_cookie_report = moli_fetch::observe_cookie_access_report_for_request(
         &executor.resource_loader().request_client().cookie_store(),
         &hop.url,

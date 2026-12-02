@@ -129,6 +129,73 @@ async fn fulfilled_main_navigation_without_location_commits_response() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn continued_redirect_hop_applies_request_edits_before_following_again() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (observed, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let router = Router::new().route(
+        "/wire",
+        any(
+            move |method: Method, headers: axum::http::HeaderMap, body: bytes::Bytes| {
+                let observed = observed.clone();
+                async move {
+                    observed.send((method, headers, body)).unwrap();
+                    (StatusCode::TEMPORARY_REDIRECT, [("location", "/final")])
+                }
+            },
+        ),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut ctx = TestContext::new();
+    let start = pause_main_fetch_navigation(&mut ctx, &format!("http://{addr}/start")).await;
+    ctx.process_async(json!({
+        "id": 4, "method": "Fetch.fulfillRequest", "sessionId": "SID-1",
+        "params": {
+            "requestId": start["params"]["requestId"], "responseCode": 302,
+            "responseHeaders": [{"name": "Location", "value": "/paused"}],
+        },
+    }))
+    .await;
+    ctx.expect_result(4, json!({}), Some("SID-1"));
+    let paused = wait_for_main_redirect_pause(&mut ctx, &format!("http://{addr}/paused")).await;
+    let upload = b"binary\x00\xff";
+    ctx.process_async(json!({
+        "id": 5, "method": "Fetch.continueRequest", "sessionId": "SID-1",
+        "params": {
+            "requestId": paused["params"]["requestId"], "url": format!("http://{addr}/wire"),
+            "method": "POST", "postData": STANDARD.encode(upload),
+            "headers": [{"name": "x-current-hop", "value": "temporary"}],
+        },
+    }))
+    .await;
+    ctx.expect_result(5, json!({}), Some("SID-1"));
+    let end = wait_for_main_redirect_pause(&mut ctx, &format!("http://{addr}/final")).await;
+    let (method, headers, body) = requests.try_recv().expect("overridden request on the wire");
+    assert_eq!(method, Method::POST);
+    assert_eq!(headers["x-current-hop"], "temporary");
+    assert_eq!(body.as_ref(), upload);
+    assert_eq!(end["params"]["request"]["method"], "POST");
+    assert!(
+        end["params"]["request"]["headers"]
+            .get("x-current-hop")
+            .is_none()
+    );
+
+    ctx.process_async(json!({
+        "id": 6, "method": "Fetch.fulfillRequest", "sessionId": "SID-1",
+        "params": {
+            "requestId": end["params"]["requestId"], "responseCode": 200,
+            "responseHeaders": [{"name": "Content-Type", "value": "text/html"}],
+            "body": STANDARD.encode("<!doctype html><title>done</title>"),
+        },
+    }))
+    .await;
+    ctx.expect_result(6, json!({}), Some("SID-1"));
+    wait_until_frame_stopped_loading(&mut ctx, "TID-1").await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn main_navigation_redirects_emit_extra_info_even_if_destination_is_aborted() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

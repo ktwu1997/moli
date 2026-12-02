@@ -217,6 +217,63 @@ pub struct PendingFetchNavigation {
     pub auth_required_blocked_intercepts: Vec<DevToolsNetworkInterceptId>,
 }
 
+impl PendingFetchNavigation {
+    pub(crate) fn apply_request_overrides(
+        &mut self,
+        url: Option<Url>,
+        method: Option<String>,
+        body: Option<bytes::Bytes>,
+        headers: Option<moli_fetch::RequestHeaders>,
+        temporary_headers: bool,
+    ) {
+        if url.is_none() && method.is_none() && body.is_none() && headers.is_none() {
+            return;
+        }
+        if let Some(executor) = self.interception.as_mut() {
+            // A paused redirect hop already owns the transport request.
+            let request = executor.request_mut();
+            if let Some(url) = url {
+                request.url = url;
+            }
+            if let Some(method) = method {
+                request.method = method;
+            }
+            if let Some(body) = body {
+                request.set_body(Some(body), None);
+            }
+            if let Some(headers) = headers {
+                let previous = std::mem::replace(&mut request.request_headers, headers);
+                if !temporary_headers {
+                    request.set_redirect_headers(None);
+                } else if request.redirect_headers().is_none() {
+                    request.set_redirect_headers(Some(previous));
+                }
+            }
+            self.navigation.update_request_snapshot(request);
+            return;
+        }
+
+        let navigation = &mut self.navigation;
+        if let Some(url) = url {
+            navigation.requested_url = url;
+        }
+        if let Some(method) = method {
+            navigation.request_method = method;
+        }
+        if let Some(body) = body {
+            navigation.set_request_body_bytes(body);
+        }
+        if let Some(headers) = headers {
+            let previous = std::mem::replace(&mut navigation.request_headers, headers);
+            if temporary_headers {
+                navigation.redirect_headers.get_or_insert(previous);
+            } else {
+                navigation.redirect_headers = None;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PendingFetchAuthNavigation {
     pub(crate) auth_retry_budget: moli_fetch::AuthRetryBudget,
