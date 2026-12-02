@@ -9,8 +9,8 @@ use crate::{
     overflow::OverflowProjection,
     projection::{RetainedPaintData, finish_layout_pass},
     taffy_tree::{
-        compute_prepared_world_layout, prepare_world_layout,
-        relayout_scope::{RelayoutRejection, RelayoutScope},
+        DocumentLayoutMode, compute_prepared_world_layout, prepare_world_layout,
+        relayout_scope::{RelayoutRejection, RelayoutScope, ScopeAttempt},
     },
 };
 use std::collections::{HashMap, HashSet};
@@ -345,10 +345,14 @@ where
     form_control_elapsed: Duration,
     retained_box_count: usize,
     pruned_source_count: usize,
-    reuse_numeric_layout: bool,
-    relayout_scope: Option<Box<RelayoutScope<N>>>,
+    numeric_plan: NumericLayoutPlan<N>,
     #[cfg(test)]
     relayout_rejection: Option<RelayoutRejection>,
+}
+
+enum NumericLayoutPlan<N> {
+    Document(DocumentLayoutMode),
+    Subtree(Box<RelayoutScope<N>>),
 }
 
 impl<N: Copy + std::fmt::Debug + Eq + Hash> PreparedLayoutPass<N> {
@@ -642,7 +646,6 @@ where
             && retained.can_reuse_layout()
             && retained.world.environment == request.environment
     });
-    let mut relayout_scope = None;
     let reused = if let Some(retained) = reusable {
         let viewport_changed = retained.viewport != request.viewport;
         if viewport_changed
@@ -690,8 +693,12 @@ where
                             root = ?scope.root, root_count = 1, member_count = scope.members.len(),
                             selection_us, refresh_us = t.elapsed().as_micros());
                     }
-                    relayout_scope = Some(Box::new(scope));
-                    Some((world, count, pruned, false))
+                    Some((
+                        world,
+                        count,
+                        pruned,
+                        NumericLayoutPlan::Subtree(Box::new(scope)),
+                    ))
                 }
                 Err(reason) => {
                     // This world may contain only part of the new formatting
@@ -709,12 +716,14 @@ where
             }
             crate::builder::update_layout_world(source, styles, &mut world, changes)?.map(
                 |(count, pruned, reuse_numeric_layout)| {
-                    (
-                        world,
-                        count,
-                        pruned,
-                        reuse_numeric_layout && !viewport_changed,
-                    )
+                    let mode = if reuse_numeric_layout && !viewport_changed {
+                        DocumentLayoutMode::Retained {
+                            invalidated: Vec::new(),
+                        }
+                    } else {
+                        DocumentLayoutMode::Fresh
+                    };
+                    (world, count, pruned, NumericLayoutPlan::Document(mode))
                 },
             )
         }
@@ -724,9 +733,14 @@ where
     if let Some(reason) = relayout_rejection {
         reason.trace();
     }
-    let (mut world, retained_box_count, pruned_source_count, reuse_numeric_layout) = match reused {
+    let (mut world, retained_box_count, pruned_source_count, mut numeric_plan) = match reused {
         Some(reused) => reused,
-        None => (build_layout_world(source, styles)?, 0, 0, false),
+        None => (
+            build_layout_world(source, styles)?,
+            0,
+            0,
+            NumericLayoutPlan::Document(DocumentLayoutMode::Fresh),
+        ),
     };
     world.environment = request.environment;
     if request.viewport.mobile_frame_size().is_some() {
@@ -743,11 +757,12 @@ where
         "viewport policy must retain only a live pass-local body box identity"
     );
     let phase_started = Instant::now();
-    let changed_retained_marker_text =
-        relayout_scope.is_none() && prepare_list_markers(&mut world)?;
+    if matches!(numeric_plan, NumericLayoutPlan::Document(_)) && prepare_list_markers(&mut world)? {
+        numeric_plan = NumericLayoutPlan::Document(DocumentLayoutMode::Fresh);
+    }
     let list_marker_elapsed = phase_started.elapsed();
     let phase_started = Instant::now();
-    if relayout_scope.is_none() {
+    if matches!(numeric_plan, NumericLayoutPlan::Document(_)) {
         prepare_form_controls(&mut world, styles)?;
     }
     let form_control_elapsed = phase_started.elapsed();
@@ -760,8 +775,7 @@ where
         form_control_elapsed,
         retained_box_count,
         pruned_source_count,
-        reuse_numeric_layout: reuse_numeric_layout && !changed_retained_marker_text,
-        relayout_scope,
+        numeric_plan,
         #[cfg(test)]
         relayout_rejection,
     })
@@ -803,6 +817,10 @@ fn measure_prepared_layout_pass_with_scrollbars<N>(
 where
     N: Copy + std::fmt::Debug + Eq + std::hash::Hash,
 {
+    let mut plan = std::mem::replace(
+        &mut prepared.numeric_plan,
+        NumericLayoutPlan::Document(DocumentLayoutMode::Fresh),
+    );
     let world = &mut prepared.world;
     let retain_inline = prepared.request.retains_layout_world();
     let mut rejection = None;
@@ -817,10 +835,10 @@ where
             }
             world.inline_numeric_reuse = None;
             world.retained_inline_fonts = Some(Box::new(fonts));
-            prepared.reuse_numeric_layout = false;
-            if prepared.relayout_scope.take().is_some() {
+            if matches!(plan, NumericLayoutPlan::Subtree(_)) {
                 rejection = Some(RelayoutRejection::ExternalInputsChanged);
             }
+            plan = NumericLayoutPlan::Document(DocumentLayoutMode::Fresh);
         }
         if let Some(numeric) = &mut world.inline_numeric_reuse {
             numeric.begin_pass();
@@ -829,16 +847,20 @@ where
         }
     }
     world.validate_invariants()?;
-    if let Some(scope) = prepared.relayout_scope.take() {
-        if frozen_scrollbars.0.is_empty() {
+    let mode = match plan {
+        NumericLayoutPlan::Document(mode) => mode,
+        NumericLayoutPlan::Subtree(scope) if frozen_scrollbars.0.is_empty() => {
             return measure_relayout_scope(prepared, services, frozen_scrollbars, *scope);
         }
-        rejection = Some(RelayoutRejection::ScrollbarFeedback);
-    }
+        NumericLayoutPlan::Subtree(_) => {
+            rejection = Some(RelayoutRejection::ScrollbarFeedback);
+            DocumentLayoutMode::Fresh
+        }
+    };
     if let Some(reason) = rejection {
         prepared.record_relayout_rejection(reason);
     }
-    measure_document_layout(prepared, services, frozen_scrollbars, Vec::new())
+    measure_document_layout(prepared, services, frozen_scrollbars, mode)
 }
 
 #[cold]
@@ -847,7 +869,7 @@ fn measure_relayout_scope<N>(
     mut prepared: PreparedLayoutPass<N>,
     services: &mut DocumentLayoutServices,
     frozen_scrollbars: &AutoScrollbars<N>,
-    mut scope: RelayoutScope<N>,
+    scope: RelayoutScope<N>,
 ) -> Result<MeasuredLayoutPass<N>, LayoutError>
 where
     N: Copy + std::fmt::Debug + Eq + std::hash::Hash,
@@ -868,39 +890,17 @@ where
     world.boxes[root].inline_static_position = root_inline_position;
     let inline_preparation_elapsed = phase.elapsed();
     let phase = Instant::now();
-    let (overflow, rebuilt) = match scope.measure(world, prepared.request.viewport)? {
-        Ok(measurement) => measurement,
-        Err(reason) => {
+    let (overflow, graph_rebuilt) = match scope.measure(world, prepared.request.viewport)? {
+        ScopeAttempt::Applied {
+            overflow,
+            graph_rebuilt,
+        } => (overflow, graph_rebuilt),
+        ScopeAttempt::RetryDocument { reason, mode } => {
             let trial_elapsed = phase.elapsed();
-            // A closed trial only writes its member boxes. With the accepted
-            // graph still in use, the document pass can invalidate those
-            // boxes and their numeric ancestors and keep unrelated results.
-            // Float placement also depends on the shared block context,
-            // which is absent from the numeric cache key.
-            let reuse_outside = reason == RelayoutRejection::OuterLayoutChanged
-                && world
-                    .numeric_tree
-                    .as_ref()
-                    .is_some_and(|tree| tree.overflow.is_some())
-                && !world.boxes.values().any(|item| item.style.is_floated());
-            let invalidated = if reuse_outside {
-                if let Some(inline) = &mut world.inline_numeric_reuse {
-                    for &id in &scope.members {
-                        inline.discard_owner(id);
-                    }
-                }
-                scope.members.into_iter().collect()
-            } else {
-                // A fresh numeric pass also clears the trial's boundary
-                // observations, Grid details, and overflow.
-                world.inline_numeric_reuse =
-                    Some(Box::new(crate::inline::InlineNumericReuse::new()));
-                Vec::new()
-            };
-            prepared.reuse_numeric_layout = reuse_outside;
+            prepare_document_retry(world, &mode);
             prepared.record_relayout_rejection(reason);
             let mut measured =
-                measure_document_layout(prepared, services, frozen_scrollbars, invalidated)?;
+                measure_document_layout(prepared, services, frozen_scrollbars, mode)?;
             measured.inline_preparation_elapsed += inline_preparation_elapsed;
             measured.numeric_layout_elapsed += trial_elapsed;
             return Ok(measured);
@@ -915,8 +915,8 @@ where
         numeric_metrics: NumericLayoutMetrics {
             pass_count: 1,
             first_pass_elapsed: elapsed,
-            reused_tree: !rebuilt,
-            reused_overflow_projection: !rebuilt,
+            reused_tree: !graph_rebuilt,
+            reused_overflow_projection: !graph_rebuilt,
             relayout_root: Some(root),
             ..NumericLayoutMetrics::default()
         },
@@ -925,18 +925,40 @@ where
     })
 }
 
+fn prepare_document_retry<N: Copy + std::fmt::Debug + Eq + Hash>(
+    world: &mut LayoutWorld<N>,
+    mode: &DocumentLayoutMode,
+) {
+    match mode {
+        DocumentLayoutMode::Fresh => {
+            world.inline_numeric_reuse = Some(Box::new(crate::inline::InlineNumericReuse::new()));
+        }
+        DocumentLayoutMode::Retained { invalidated } => {
+            if let Some(inline) = &mut world.inline_numeric_reuse {
+                for &id in invalidated {
+                    inline.discard_owner(id);
+                }
+            }
+        }
+    }
+}
+
 fn measure_document_layout<N>(
     mut prepared: PreparedLayoutPass<N>,
     services: &mut DocumentLayoutServices,
     frozen_scrollbars: &AutoScrollbars<N>,
-    mut invalidated: Vec<crate::LayoutBoxId>,
+    mode: DocumentLayoutMode,
 ) -> Result<MeasuredLayoutPass<N>, LayoutError>
 where
     N: Copy + std::fmt::Debug + Eq + std::hash::Hash,
 {
     let world = &mut prepared.world;
     let retain_inline = prepared.request.retains_layout_world();
-    if prepared.reuse_numeric_layout {
+    let (reuse_numeric_layout, mut invalidated) = match mode {
+        DocumentLayoutMode::Fresh => (false, Vec::new()),
+        DocumentLayoutMode::Retained { invalidated } => (true, invalidated),
+    };
+    if reuse_numeric_layout {
         // Revisit cached Taffy branches that cover IFC fragments. Their
         // inline results are restored or rebuilt under the current inputs.
         invalidated.extend(world.boxes.keyed().filter_map(|(id, layout_box)| {
@@ -955,7 +977,7 @@ where
     prepare_scrollbar_styles(
         world,
         frozen_scrollbars,
-        prepared.reuse_numeric_layout,
+        reuse_numeric_layout,
         &mut invalidated,
     );
     let request = prepared.request;
@@ -966,7 +988,7 @@ where
         let (metrics, overflow) = compute_world_layout_with_scrollbars(
             world,
             request.viewport,
-            prepared.reuse_numeric_layout,
+            reuse_numeric_layout,
             invalidated,
         )?;
         (metrics, overflow, None)
