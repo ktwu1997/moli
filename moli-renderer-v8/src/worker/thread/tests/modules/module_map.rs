@@ -2,6 +2,93 @@ use super::source_phase::ModuleSourceServer;
 use super::*;
 
 #[tokio::test]
+async fn worker_ready_messages_run_during_a_cached_dynamic_import_batch() {
+    ensure_v8();
+    let mut server = ModuleSourceServer::start().await;
+    let mut handle = server.worker(
+        r#"
+        import('./cached.mjs').then(() => postMessage('warmed'));
+        const channel = new MessageChannel();
+        let completed = 0;
+        channel.port1.onmessage = () => postMessage(['message', completed]);
+        onmessage = () => {
+            channel.port2.postMessage(null);
+            const imports = Array.from({length: 256}, () =>
+                import('./cached.mjs').then(() => ++completed));
+            Promise.all(imports).then(() => postMessage(['imports', completed]));
+        };
+        "#
+        .into(),
+        WorkerScriptKind::Classic,
+    );
+    server
+        .respond(
+            "/worker/cached.mjs",
+            "200 OK",
+            "text/javascript",
+            "export {};",
+        )
+        .await;
+    assert_eq!(recv_post_json(&mut handle).await, r#""warmed""#);
+    handle.post_message(serialize_test_string("begin"));
+    let message: (String, usize) =
+        serde_json::from_str(&recv_post_json(&mut handle).await).unwrap();
+    assert_eq!(message.0, "message");
+    assert!(message.1 < 256);
+    assert_eq!(recv_post_json(&mut handle).await, r#"["imports",256]"#);
+    handle.terminate_and_join();
+    server.assert_no_more_requests();
+}
+
+#[cfg(feature = "devtools")]
+#[tokio::test]
+async fn worker_debugger_can_start_a_dynamic_import_before_bootstrap() {
+    ensure_v8();
+    let mut server = ModuleSourceServer::start().await;
+    let handle = spawn_test_worker_with_options(
+        WorkerSpawnOptions::new(
+            "postMessage('started')".to_owned(),
+            format!("{}/worker/main.js", server.url),
+        )
+        .with_pause_evaluation_until_debugger(true),
+    );
+    let (response_tx, response_rx) = oneshot::channel();
+    assert!(
+        handle.dispatch_runtime_protocol_message(
+            None,
+            serde_json::json!({
+                "id": 1,
+                "method": "Runtime.evaluate",
+                "params": {"expression": "import('./debug.mjs')"}
+            })
+            .to_string(),
+            None,
+            response_tx,
+        )
+    );
+    let messages = timeout(TIMEOUT, response_rx)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(messages.into_iter().any(|message| {
+        let response = message.into_v8_inspector_message();
+        response["id"] == 1
+            && response["result"]["result"]["subtype"] == "promise"
+            && response["result"].get("exceptionDetails").is_none()
+    }));
+    server
+        .respond(
+            "/worker/debug.mjs",
+            "200 OK",
+            "text/javascript",
+            "export {};",
+        )
+        .await;
+    handle.terminate_and_join();
+}
+
+#[tokio::test]
 async fn worker_module_map_shares_fetches_across_graphs_and_parent_edges() {
     ensure_v8();
     let mut server = ModuleSourceServer::start().await;
