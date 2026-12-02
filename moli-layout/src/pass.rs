@@ -346,23 +346,11 @@ where
     retained_box_count: usize,
     pruned_source_count: usize,
     numeric_plan: NumericLayoutPlan<N>,
-    #[cfg(test)]
-    relayout_rejection: Option<RelayoutRejection>,
 }
 
 enum NumericLayoutPlan<N> {
     Document(DocumentLayoutMode),
     Subtree(Box<RelayoutScope<N>>),
-}
-
-impl<N: Copy + std::fmt::Debug + Eq + Hash> PreparedLayoutPass<N> {
-    fn record_relayout_rejection(&mut self, reason: RelayoutRejection) {
-        reason.trace();
-        #[cfg(test)]
-        {
-            self.relayout_rejection = Some(reason);
-        }
-    }
 }
 
 /// A complete retained box update includes every changed native and style
@@ -630,17 +618,6 @@ where
         request.environment.scrollbars_hidden = true;
     }
     let profile = moli_trace::cpu_profile_enabled();
-    let mut relayout_rejection = None;
-    if retained.as_ref().is_some_and(|retained| {
-        retained.world.environment != request.environment
-            && retained
-                .world
-                .relayout_boundaries
-                .as_ref()
-                .is_some_and(|boundaries| !boundaries.is_empty())
-    }) {
-        relayout_rejection = Some(RelayoutRejection::ExternalInputsChanged);
-    }
     let reusable = retained.filter(|retained| {
         request.retains_layout_world()
             && retained.can_reuse_layout()
@@ -648,37 +625,23 @@ where
     });
     let reused = if let Some(retained) = reusable {
         let viewport_changed = retained.viewport != request.viewport;
-        if viewport_changed
-            && retained
-                .world
-                .relayout_boundaries
-                .as_ref()
-                .is_some_and(|boundaries| !boundaries.is_empty())
-        {
-            relayout_rejection = Some(RelayoutRejection::ExternalInputsChanged);
-        }
         // DOM damage does not describe media-query or viewport-unit changes.
         let changes = if viewport_changed { None } else { changes };
         let scope = changes
             .filter(|_| !request.requests_paint())
             .and_then(|changes| {
                 let selection_started = profile.then(Instant::now);
-                match crate::builder::select_relayout_scope(
+                let scope = crate::builder::select_relayout_scope(
                     source,
                     styles,
                     &retained.world,
                     changes,
-                ) {
-                    Ok(scope) => Some((
-                        scope,
-                        changes,
-                        selection_started.map(|t| t.elapsed().as_micros()),
-                    )),
-                    Err(reason) => {
-                        relayout_rejection = Some(reason);
-                        None
-                    }
-                }
+                )?;
+                Some((
+                    scope,
+                    changes,
+                    selection_started.map(|t| t.elapsed().as_micros()),
+                ))
             });
         if let Some((mut scope, changes, selection_us)) = scope {
             // Keep the accepted line fragments of the other formatting contexts.
@@ -687,7 +650,7 @@ where
             match crate::builder::refresh_relayout_scope(
                 source, styles, &mut world, &mut scope, changes,
             )? {
-                Ok((count, pruned)) => {
+                Some((count, pruned)) => {
                     if let Some(t) = refresh_started {
                         tracing::info!(target: "moli_cpu_profile", stage = "layout_subtree_refresh",
                             root = ?scope.root, root_count = 1, member_count = scope.members.len(),
@@ -700,12 +663,9 @@ where
                         NumericLayoutPlan::Subtree(Box::new(scope)),
                     ))
                 }
-                Err(reason) => {
-                    // This world may contain only part of the new formatting
-                    // tree and source index. Rebuild with the source in hand.
-                    relayout_rejection = Some(reason);
-                    None
-                }
+                // This world may contain only part of the new formatting
+                // tree and source index. Rebuild with the source in hand.
+                None => None,
             }
         } else {
             // Paint metadata indexes the previous publication.
@@ -730,9 +690,6 @@ where
     } else {
         None
     };
-    if let Some(reason) = relayout_rejection {
-        reason.trace();
-    }
     let (mut world, retained_box_count, pruned_source_count, mut numeric_plan) = match reused {
         Some(reused) => reused,
         None => (
@@ -776,8 +733,6 @@ where
         retained_box_count,
         pruned_source_count,
         numeric_plan,
-        #[cfg(test)]
-        relayout_rejection,
     })
 }
 
@@ -823,7 +778,6 @@ where
     );
     let world = &mut prepared.world;
     let retain_inline = prepared.request.retains_layout_world();
-    let mut rejection = None;
     if retain_inline {
         world
             .relayout_boundaries
@@ -836,7 +790,7 @@ where
             world.inline_numeric_reuse = None;
             world.retained_inline_fonts = Some(Box::new(fonts));
             if matches!(plan, NumericLayoutPlan::Subtree(_)) {
-                rejection = Some(RelayoutRejection::ExternalInputsChanged);
+                RelayoutRejection::ExternalInputsChanged.trace("dispatch", None);
             }
             plan = NumericLayoutPlan::Document(DocumentLayoutMode::Fresh);
         }
@@ -853,13 +807,10 @@ where
             return measure_relayout_scope(prepared, services, frozen_scrollbars, *scope);
         }
         NumericLayoutPlan::Subtree(_) => {
-            rejection = Some(RelayoutRejection::ScrollbarFeedback);
+            RelayoutRejection::ScrollbarFeedback.trace("dispatch", None);
             DocumentLayoutMode::Fresh
         }
     };
-    if let Some(reason) = rejection {
-        prepared.record_relayout_rejection(reason);
-    }
     measure_document_layout(prepared, services, frozen_scrollbars, mode)
 }
 
@@ -895,10 +846,9 @@ where
             overflow,
             graph_rebuilt,
         } => (overflow, graph_rebuilt),
-        ScopeAttempt::RetryDocument { reason, mode } => {
+        ScopeAttempt::RetryDocument(mode) => {
             let trial_elapsed = phase.elapsed();
             prepare_document_retry(world, &mode);
-            prepared.record_relayout_rejection(reason);
             let mut measured =
                 measure_document_layout(prepared, services, frozen_scrollbars, mode)?;
             measured.inline_preparation_elapsed += inline_preparation_elapsed;

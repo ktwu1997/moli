@@ -422,6 +422,12 @@ fn request(scrollbars_hidden: bool) -> LayoutPassRequest {
         .with_environment(crate::LayoutEnvironment { scrollbars_hidden })
 }
 
+enum ExpectedLayout {
+    Document,
+    Subtree(u8),
+    SubtreeFallback(u8),
+}
+
 #[track_caller]
 fn relayout(
     before: &Fixture,
@@ -430,7 +436,7 @@ fn relayout(
     changes: &[LayoutSourceChange<u8>],
     request: LayoutPassRequest,
     services: &mut DocumentLayoutServices,
-    expected: Result<u8, RelayoutRejection>,
+    expected: ExpectedLayout,
 ) -> LayoutPassResult<u8> {
     let prepared = prepare_layout_pass_reusing(
         after,
@@ -444,30 +450,23 @@ fn relayout(
         NumericLayoutPlan::Subtree(scope) => Some(scope.root),
         NumericLayoutPlan::Document(_) => None,
     };
-    if let Ok(node) = expected {
+    if let ExpectedLayout::Subtree(node) | ExpectedLayout::SubtreeFallback(node) = expected {
         assert_eq!(
             planned_root,
             prepared.world.source_box(node),
             "selected root for node {node}"
         );
-    } else if expected == Err(RelayoutRejection::OuterLayoutChanged) {
-        assert!(planned_root.is_some(), "expected a numeric trial");
     }
     let measured = measure_prepared_layout_pass(prepared, services).unwrap();
-    let actual = measured
-        .numeric_metrics
-        .relayout_root
-        .map(|id| {
-            assert_eq!(measured.numeric_metrics.pass_count, 1);
-            measured.prepared.world.boxes[id].source.unwrap()
-        })
-        .ok_or_else(|| {
-            measured
-                .prepared
-                .relayout_rejection
-                .expect("document fallback should have a reason")
-        });
-    assert_eq!(actual, expected);
+    let actual_root = measured.numeric_metrics.relayout_root.map(|id| {
+        assert_eq!(measured.numeric_metrics.pass_count, 1);
+        measured.prepared.world.boxes[id].source.unwrap()
+    });
+    let expected_root = match expected {
+        ExpectedLayout::Subtree(node) => Some(node),
+        ExpectedLayout::Document | ExpectedLayout::SubtreeFallback(_) => None,
+    };
+    assert_eq!(actual_root, expected_root);
     let retained = finish_measured_layout_pass(
         measured,
         after,
@@ -549,7 +548,7 @@ fn root_child_insertion_and_removal_replay_the_absolute_boundary() {
         &[LayoutSourceChange::Node(3)],
         request,
         &mut services,
-        Ok(3),
+        ExpectedLayout::Subtree(3),
     );
     assert!(inserted.used_size_for_source(5).is_some());
     let removed = relayout(
@@ -559,7 +558,7 @@ fn root_child_insertion_and_removal_replay_the_absolute_boundary() {
         &[LayoutSourceChange::Node(3)],
         request,
         &mut services,
-        Ok(3),
+        ExpectedLayout::Subtree(3),
     );
     assert!(removed.source_output(5).is_none());
 }
@@ -676,7 +675,7 @@ fn chooses_a_common_outer_boundary_and_rejects_changed_root_inputs() {
         ],
         request,
         &mut services,
-        Ok(3),
+        ExpectedLayout::Subtree(3),
     );
     let mut wider = after.clone();
     wider.set_size(4, 50.0, 40.0);
@@ -687,7 +686,7 @@ fn chooses_a_common_outer_boundary_and_rejects_changed_root_inputs() {
         &[LayoutSourceChange::Node(4)],
         request,
         &mut services,
-        Ok(3),
+        ExpectedLayout::Subtree(3),
     );
     let mut moved = wider.clone();
     moved.children.insert(1, vec![3, 4]);
@@ -703,7 +702,7 @@ fn chooses_a_common_outer_boundary_and_rejects_changed_root_inputs() {
         ],
         request,
         &mut services,
-        Err(RelayoutRejection::ExternalInputsChanged),
+        ExpectedLayout::Document,
     );
     let mut removed = moved.clone();
     removed.children.insert(1, vec![4]);
@@ -716,7 +715,7 @@ fn chooses_a_common_outer_boundary_and_rejects_changed_root_inputs() {
         &[LayoutSourceChange::Node(3)],
         request,
         &mut services,
-        Err(RelayoutRejection::ExternalInputsChanged),
+        ExpectedLayout::Document,
     );
     assert!(retained.source_output(3).is_none());
 }
@@ -754,7 +753,7 @@ fn handles_transparent_children_and_pseudos_without_retaining_old_mappings() {
         &[LayoutSourceChange::Subtree(8)],
         request,
         &mut services,
-        Ok(3),
+        ExpectedLayout::Subtree(3),
     );
     assert!(retained.source_output(9).is_none());
     assert!(
@@ -771,7 +770,7 @@ fn handles_transparent_children_and_pseudos_without_retaining_old_mappings() {
         &[LayoutSourceChange::ElementStyle(3)],
         request,
         &mut services,
-        Err(RelayoutRejection::ExternalInputsChanged),
+        ExpectedLayout::Document,
     );
     let retained = relayout(
         &pseudo,
@@ -780,7 +779,7 @@ fn handles_transparent_children_and_pseudos_without_retaining_old_mappings() {
         &[LayoutSourceChange::ElementStyle(3)],
         request,
         &mut services,
-        Err(RelayoutRejection::ExternalInputsChanged),
+        ExpectedLayout::Document,
     );
     assert!(retained.source_output(3).is_some());
 }
@@ -865,7 +864,7 @@ fn ordinary_grid_rebuilds_tracks_and_out_of_flow_geometry_across_passes() {
         &[LayoutSourceChange::Node(10)],
         request,
         &mut services,
-        Ok(3),
+        ExpectedLayout::Subtree(3),
     );
     assert_ne!(
         retained.used_grid_tracks_for_source(4),
@@ -887,7 +886,7 @@ fn ordinary_grid_rebuilds_tracks_and_out_of_flow_geometry_across_passes() {
         &[LayoutSourceChange::Node(4)],
         request,
         &mut services,
-        Ok(3),
+        ExpectedLayout::Subtree(3),
     );
     let mut retained = relayout(
         &inserted,
@@ -896,7 +895,7 @@ fn ordinary_grid_rebuilds_tracks_and_out_of_flow_geometry_across_passes() {
         &[LayoutSourceChange::Node(4)],
         request,
         &mut services,
-        Ok(3),
+        ExpectedLayout::Subtree(3),
     );
     assert!(retained.source_output(11).is_none());
 
@@ -919,7 +918,7 @@ fn ordinary_grid_rebuilds_tracks_and_out_of_flow_geometry_across_passes() {
         &[LayoutSourceChange::Node(4)],
         request,
         &mut services,
-        Ok(3),
+        ExpectedLayout::Subtree(3),
     );
     assert!(retained.used_grid_tracks_for_source(4).is_none());
 
@@ -932,7 +931,7 @@ fn ordinary_grid_rebuilds_tracks_and_out_of_flow_geometry_across_passes() {
         &[LayoutSourceChange::Node(4)],
         request,
         &mut services,
-        Ok(3),
+        ExpectedLayout::Subtree(3),
     );
     let retained = relayout(
         &longer,
@@ -941,7 +940,7 @@ fn ordinary_grid_rebuilds_tracks_and_out_of_flow_geometry_across_passes() {
         &[LayoutSourceChange::Node(3)],
         request,
         &mut services,
-        Ok(3),
+        ExpectedLayout::Subtree(3),
     );
     assert!(retained.used_grid_tracks_for_source(4).is_none());
     assert_eq!(retained.used_grid_tracks_for_source(2), Some(outside));
@@ -968,7 +967,7 @@ fn clipped_flow_root_republishes_its_scroll_extent_and_keeps_parent_geometry() {
         ],
         request,
         &mut services,
-        Ok(3),
+        ExpectedLayout::Subtree(3),
     );
     assert_eq!(retained.box_model_for_source(3), Some(original_panel));
     assert_eq!(
@@ -989,7 +988,7 @@ fn clipped_flow_root_republishes_its_scroll_extent_and_keeps_parent_geometry() {
         &[LayoutSourceChange::Node(3)],
         request,
         &mut services,
-        Ok(3),
+        ExpectedLayout::Subtree(3),
     );
     assert_eq!(
         retained
@@ -1017,7 +1016,7 @@ fn verifies_flow_root_baselines_before_accepting_a_numeric_trial() {
         &[LayoutSourceChange::Node(4)],
         request,
         &mut services,
-        Err(RelayoutRejection::OuterLayoutChanged),
+        ExpectedLayout::SubtreeFallback(3),
     );
     assert!(!retained.metrics.reused_overflow_projection);
     assert_eq!(retained.metrics.retained_numeric_layout_hits, 0);
@@ -1028,7 +1027,7 @@ fn verifies_flow_root_baselines_before_accepting_a_numeric_trial() {
         &[],
         request,
         &mut services,
-        Err(RelayoutRejection::NoBoundary),
+        ExpectedLayout::Document,
     );
     let mut appended = after.clone();
     appended.children.get_mut(&3).unwrap().push(5);
@@ -1040,7 +1039,7 @@ fn verifies_flow_root_baselines_before_accepting_a_numeric_trial() {
         &[LayoutSourceChange::Node(3)],
         request,
         &mut services,
-        Ok(3),
+        ExpectedLayout::Subtree(3),
     );
 }
 
@@ -1067,7 +1066,7 @@ fn rejected_trial_with_unchanged_topology_keeps_outside_caches() {
         &[LayoutSourceChange::ElementStyle(4)],
         request,
         &mut services,
-        Err(RelayoutRejection::OuterLayoutChanged),
+        ExpectedLayout::SubtreeFallback(3),
     );
     assert!(retained.metrics.reused_overflow_projection);
     assert!(retained.metrics.retained_numeric_layout_hits > 0);
@@ -1082,7 +1081,7 @@ fn rejected_trial_with_unchanged_topology_keeps_outside_caches() {
         &[LayoutSourceChange::Node(3)],
         request,
         &mut services,
-        Ok(3),
+        ExpectedLayout::Subtree(3),
     );
 }
 
@@ -1105,7 +1104,7 @@ fn flow_root_checks_parent_viewport_environment_fonts_and_scrollbar_feedback() {
         ],
         request,
         &mut services,
-        Err(RelayoutRejection::ExternalInputsChanged),
+        ExpectedLayout::Document,
     );
 
     let mut after = parent_style.clone();
@@ -1120,7 +1119,7 @@ fn flow_root_checks_parent_viewport_environment_fonts_and_scrollbar_feedback() {
         &[LayoutSourceChange::ElementStyle(4)],
         resized,
         &mut services,
-        Err(RelayoutRejection::ExternalInputsChanged),
+        ExpectedLayout::Document,
     );
     let hidden = resized.with_environment(crate::LayoutEnvironment {
         scrollbars_hidden: true,
@@ -1132,7 +1131,7 @@ fn flow_root_checks_parent_viewport_environment_fonts_and_scrollbar_feedback() {
         &[LayoutSourceChange::Node(4)],
         hidden,
         &mut services,
-        Err(RelayoutRejection::ExternalInputsChanged),
+        ExpectedLayout::Document,
     );
     let mut services =
         DocumentLayoutServices::with_system_font_policy(crate::SystemFontPolicy::Disabled);
@@ -1143,7 +1142,7 @@ fn flow_root_checks_parent_viewport_environment_fonts_and_scrollbar_feedback() {
         &[LayoutSourceChange::Node(4)],
         hidden,
         &mut services,
-        Err(RelayoutRejection::ExternalInputsChanged),
+        ExpectedLayout::Document,
     );
     let mut retained = relayout(
         &after,
@@ -1152,7 +1151,7 @@ fn flow_root_checks_parent_viewport_environment_fonts_and_scrollbar_feedback() {
         &[LayoutSourceChange::Node(4)],
         resized,
         &mut services,
-        Err(RelayoutRejection::ExternalInputsChanged),
+        ExpectedLayout::Document,
     );
 
     let mut auto = after.clone();
@@ -1166,7 +1165,7 @@ fn flow_root_checks_parent_viewport_environment_fonts_and_scrollbar_feedback() {
         &[LayoutSourceChange::Node(4)],
         resized,
         &mut services,
-        Err(RelayoutRejection::ScrollbarFeedback),
+        ExpectedLayout::Document,
     );
     assert!(retained.metrics.numeric_layout_pass_count > 1);
 }
@@ -1192,7 +1191,7 @@ fn flow_root_does_not_replay_as_a_flex_or_grid_item() {
             &[LayoutSourceChange::ElementStyle(4)],
             request,
             &mut services,
-            Err(RelayoutRejection::NoBoundary),
+            ExpectedLayout::Document,
         );
     }
 }
@@ -1216,7 +1215,7 @@ fn a_new_positioned_descendant_with_an_outside_containing_block_forces_full_layo
         &[LayoutSourceChange::Node(3)],
         request,
         &mut services,
-        Err(RelayoutRejection::OpenDependencies),
+        ExpectedLayout::SubtreeFallback(3),
     );
     assert!(retained.used_size_for_source(5).is_some());
 }
