@@ -1274,6 +1274,7 @@ mod tests {
             embedded_frame_elapsed: std::time::Duration::ZERO,
             projection_elapsed: std::time::Duration::ZERO,
             numeric_layout_pass_count: 0,
+            subtree_layout_root_count: 0,
             numeric_feedback_invalidated_node_count: 0,
             numeric_feedback_overflow_recomputed_node_count: 0,
             box_count: 0,

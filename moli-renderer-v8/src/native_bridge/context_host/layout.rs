@@ -588,6 +588,7 @@ impl PageScriptHost {
                 embedded_frame_us = metrics.embedded_frame_elapsed.as_micros(),
                 projection_us = metrics.projection_elapsed.as_micros(),
                 numeric_layout_pass_count = metrics.numeric_layout_pass_count,
+                subtree_layout_root_count = metrics.subtree_layout_root_count,
                 numeric_feedback_invalidated_node_count = metrics
                     .numeric_feedback_invalidated_node_count,
                 numeric_feedback_overflow_recomputed_node_count = metrics

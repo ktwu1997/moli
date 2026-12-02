@@ -5,8 +5,8 @@ use taffy::{Cache, DetailedLayoutInfo, Layout, Point, Size, Style};
 
 use crate::{
     LayoutCssImageReference, LayoutElementSemantics, LayoutError, LayoutOutputBoxId, LayoutPoint,
-    LayoutPseudo, LayoutResolvedGridTracks, LayoutScrollbarAxis, LayoutScrollbarColors,
-    LayoutScrollbarGutter, LayoutScrollbarWidth, ResolvedLayoutStyle,
+    LayoutPseudo, LayoutScrollbarAxis, LayoutScrollbarColors, LayoutScrollbarGutter,
+    LayoutScrollbarWidth, ResolvedLayoutStyle, grid::GridLayoutOutput,
     inline::InlineFormattingContext, replaced::ReplacedContext, style::LayoutOverflowMode,
 };
 
@@ -696,9 +696,9 @@ where
     pub(crate) collapsed_table_borders: HashMap<LayoutBoxId, crate::table::CollapsedTableBorders>,
     /// Row and column structure shares the lifetime of the numeric topology.
     pub(crate) table_structures: HashMap<LayoutBoxId, std::sync::Arc<crate::table::TableStructure>>,
-    /// Used Grid tracks for actual owners. Their canonical result is frozen
-    /// for CSSOM before this pass-local map is released.
-    pub(crate) resolved_grid_tracks: HashMap<LayoutBoxId, LayoutResolvedGridTracks>,
+    /// Resolved tracks for CSSOM and physical track bounds for overflow.
+    /// Outputs outside a relayout boundary survive a scoped publication.
+    pub(crate) grid_layout_outputs: HashMap<LayoutBoxId, GridLayoutOutput>,
     /// Native track positions and names read by Taffy's out-of-flow pass.
     pub(crate) native_grid_details: HashMap<LayoutBoxId, DetailedLayoutInfo<Atom>>,
     pub(crate) source_mapping: HashMap<N, LayoutBoxId>,
@@ -712,8 +712,8 @@ where
     pub(crate) viewport_scroll_policy: ViewportScrollPolicy,
     pub(crate) viewport_layout: ViewportLayoutState,
     pub(crate) numeric_tree: Option<crate::taffy_tree::NumericTree>,
-    pub(crate) positioned_layouts:
-        Option<Box<crate::taffy_tree::positioned_scope::PositionedLayouts>>,
+    pub(crate) relayout_boundaries:
+        Option<Box<crate::taffy_tree::relayout_scope::BoundarySnapshots<N>>>,
     pub(crate) fixed_viewport_layout: Option<Box<ViewportLayoutState>>,
     pub(crate) css_image_references: Vec<LayoutCssImageReference<N>>,
     pub(crate) inline_numeric_reuse: Option<Box<crate::inline::InlineNumericReuse>>,
@@ -753,7 +753,7 @@ where
             box_caches: Vec::new(),
             collapsed_table_borders: HashMap::new(),
             table_structures: HashMap::new(),
-            resolved_grid_tracks: HashMap::new(),
+            grid_layout_outputs: HashMap::new(),
             native_grid_details: HashMap::new(),
             source_mapping: HashMap::new(),
             display_contents_mapping: HashMap::new(),
@@ -764,7 +764,7 @@ where
             viewport_scroll_policy: ViewportScrollPolicy::default(),
             viewport_layout: ViewportLayoutState::default(),
             numeric_tree: None,
-            positioned_layouts: None,
+            relayout_boundaries: None,
             fixed_viewport_layout: None,
             css_image_references: Vec::new(),
             inline_numeric_reuse: None,
@@ -783,6 +783,9 @@ where
     }
 
     pub(crate) fn clear_layout_caches(&mut self, id: LayoutBoxId) {
+        if let Some(boundaries) = &mut self.relayout_boundaries {
+            boundaries.remove(id);
+        }
         if let Some(tree) = &mut self.numeric_tree
             && tree.overflow.is_some()
         {
@@ -799,6 +802,9 @@ where
     }
 
     pub(crate) fn clear_all_layout_caches(&mut self) {
+        if let Some(boundaries) = &mut self.relayout_boundaries {
+            boundaries.clear();
+        }
         self.retained_cache_reads = None;
         for cache in &mut self.box_caches {
             cache.clear();
@@ -843,7 +849,7 @@ where
     pub(crate) fn release_numeric_cache_storage(&mut self) {
         self.inline_numeric_reuse = None;
         self.numeric_tree = None;
-        self.positioned_layouts = None;
+        self.relayout_boundaries = None;
         self.retained_inline_fonts = None;
         self.box_caches = Vec::new();
         for layout_box in self.boxes.values_mut() {
@@ -864,11 +870,11 @@ where
                     .is_some_and(|context| context.laid_out.is_some())
             });
         }
-        // A closed positioned subtree can reuse accepted geometry outside
+        // A closed subtree can reuse accepted geometry outside
         // its scope, including paragraphs with inline objects. Keep those
         // results for layout even when nobody has requested paint.
         let preserve_accepted_geometry = self
-            .positioned_layouts
+            .relayout_boundaries
             .as_ref()
             .is_some_and(|layouts| !layouts.is_empty());
         for (id, layout_box) in self.boxes.keyed_mut() {
@@ -1196,7 +1202,7 @@ where
         self.numeric_tree = None;
         self.boxes.retain(|id| live.contains_key(id));
         assert_eq!(self.boxes.len(), live.len());
-        if let Some(layouts) = self.positioned_layouts.as_mut() {
+        if let Some(layouts) = self.relayout_boundaries.as_mut() {
             layouts.retain(|id| live.contains_key(id));
         }
         for layout_box in self.boxes.values_mut() {

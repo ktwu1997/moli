@@ -58,6 +58,8 @@ pub struct LayoutPassMetrics {
     pub embedded_frame_elapsed: Duration,
     pub projection_elapsed: Duration,
     pub numeric_layout_pass_count: usize,
+    /// Roots whose local numeric layout was accepted for this publication.
+    pub subtree_layout_root_count: usize,
     /// Number of box-cache entries explicitly invalidated across automatic
     /// scrollbar feedback iterations. Unchanged subtrees stay cacheable.
     pub numeric_feedback_invalidated_node_count: usize,
