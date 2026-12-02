@@ -1,2 +1,3 @@
+IndexedDB/idb-partitioned-coverage.sub.html
 css/css-nesting/implicit-parent-insertion-crash.html
 editing/crashtests/insertparagraph-in-listitem-in-svg-followed-by-collapsible-spaces.html
