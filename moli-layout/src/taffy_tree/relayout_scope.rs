@@ -407,7 +407,7 @@ impl<N: Copy + Debug + Eq + Hash> RelayoutScope<N> {
     }
 
     pub(crate) fn measure(
-        self,
+        &mut self,
         world: &mut LayoutWorld<N>,
         viewport: LayoutViewport,
     ) -> Result<Result<(OverflowProjection, bool), RelayoutRejection>, LayoutError> {
@@ -428,7 +428,7 @@ impl<N: Copy + Debug + Eq + Hash> RelayoutScope<N> {
             let (positioned_static_sources, table_roots) = prepare_layout_tree(world, false);
             validate_numeric_depth(world)?;
             let mut compatible = table_roots.is_empty();
-            let mut placeholders = self.placeholders;
+            let mut placeholders = std::mem::take(&mut self.placeholders);
             for source in &positioned_static_sources {
                 match *source {
                     PositionedStaticSource::BlockPlaceholder {
@@ -490,8 +490,12 @@ impl<N: Copy + Debug + Eq + Hash> RelayoutScope<N> {
             .kind
             .same_outer_layout(&self.snapshot.output, &output)
         {
-            world.finish_numeric_layout_tracking();
-            return Ok(Err(RelayoutRejection::OuterLayoutChanged));
+            let touched = world.finish_numeric_layout_tracking();
+            return Ok(Err(if touched.iter().all(|id| members.contains(id)) {
+                RelayoutRejection::OuterLayoutChanged
+            } else {
+                RelayoutRejection::OpenDependencies
+            }));
         }
         // The root keeps its accepted placement. Its descendants may acquire
         // inline positions during remeasurement, including nested adapters.

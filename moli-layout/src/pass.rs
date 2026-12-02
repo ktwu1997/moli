@@ -838,7 +838,7 @@ where
     if let Some(reason) = rejection {
         prepared.record_relayout_rejection(reason);
     }
-    measure_document_layout(prepared, services, frozen_scrollbars)
+    measure_document_layout(prepared, services, frozen_scrollbars, Vec::new())
 }
 
 #[cold]
@@ -847,7 +847,7 @@ fn measure_relayout_scope<N>(
     mut prepared: PreparedLayoutPass<N>,
     services: &mut DocumentLayoutServices,
     frozen_scrollbars: &AutoScrollbars<N>,
-    scope: RelayoutScope<N>,
+    mut scope: RelayoutScope<N>,
 ) -> Result<MeasuredLayoutPass<N>, LayoutError>
 where
     N: Copy + std::fmt::Debug + Eq + std::hash::Hash,
@@ -871,12 +871,39 @@ where
     let (overflow, rebuilt) = match scope.measure(world, prepared.request.viewport)? {
         Ok(measurement) => measurement,
         Err(reason) => {
-            // The document pass resets numeric caches, boundary observations
-            // and overflow. Discard inline results from the trial as well.
-            world.inline_numeric_reuse = Some(Box::new(crate::inline::InlineNumericReuse::new()));
-            prepared.reuse_numeric_layout = false;
+            let trial_elapsed = phase.elapsed();
+            // A closed trial only writes its member boxes. With the accepted
+            // graph still in use, the document pass can invalidate those
+            // boxes and their numeric ancestors and keep unrelated results.
+            // Float placement also depends on the shared block context,
+            // which is absent from the numeric cache key.
+            let reuse_outside = reason == RelayoutRejection::OuterLayoutChanged
+                && world
+                    .numeric_tree
+                    .as_ref()
+                    .is_some_and(|tree| tree.overflow.is_some())
+                && !world.boxes.values().any(|item| item.style.is_floated());
+            let invalidated = if reuse_outside {
+                if let Some(inline) = &mut world.inline_numeric_reuse {
+                    for &id in &scope.members {
+                        inline.discard_owner(id);
+                    }
+                }
+                scope.members.into_iter().collect()
+            } else {
+                // A fresh numeric pass also clears the trial's boundary
+                // observations, Grid details, and overflow.
+                world.inline_numeric_reuse =
+                    Some(Box::new(crate::inline::InlineNumericReuse::new()));
+                Vec::new()
+            };
+            prepared.reuse_numeric_layout = reuse_outside;
             prepared.record_relayout_rejection(reason);
-            return measure_document_layout(prepared, services, frozen_scrollbars);
+            let mut measured =
+                measure_document_layout(prepared, services, frozen_scrollbars, invalidated)?;
+            measured.inline_preparation_elapsed += inline_preparation_elapsed;
+            measured.numeric_layout_elapsed += trial_elapsed;
+            return Ok(measured);
         }
     };
     let elapsed = phase.elapsed();
@@ -902,13 +929,13 @@ fn measure_document_layout<N>(
     mut prepared: PreparedLayoutPass<N>,
     services: &mut DocumentLayoutServices,
     frozen_scrollbars: &AutoScrollbars<N>,
+    mut invalidated: Vec<crate::LayoutBoxId>,
 ) -> Result<MeasuredLayoutPass<N>, LayoutError>
 where
     N: Copy + std::fmt::Debug + Eq + std::hash::Hash,
 {
     let world = &mut prepared.world;
     let retain_inline = prepared.request.retains_layout_world();
-    let mut invalidated = Vec::new();
     if prepared.reuse_numeric_layout {
         // Revisit cached Taffy branches that cover IFC fragments. Their
         // inline results are restored or rebuilt under the current inputs.
