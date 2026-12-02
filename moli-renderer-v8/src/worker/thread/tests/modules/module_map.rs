@@ -89,6 +89,86 @@ async fn worker_debugger_can_start_a_dynamic_import_before_bootstrap() {
 }
 
 #[tokio::test]
+async fn worker_dynamic_import_settles_before_close_discards_future_tasks() {
+    ensure_v8();
+    for (command, expected) in [
+        ("resolve", r#"["resolved",42]"#),
+        ("reject", r#"["rejected",true]"#),
+    ] {
+        let mut server = ModuleSourceServer::start().await;
+        let mut handle = server.worker(
+            r#"
+            self.rejectionReason = { reason: 'top-level await' };
+            import('./await.mjs').then(
+                namespace => postMessage(['resolved', namespace.value]),
+                reason => postMessage(['rejected', reason === self.rejectionReason]));
+            onmessage = ({data}) => {
+                self.releaseEvaluation(data === 'reject');
+                close();
+            };
+            "#
+            .into(),
+            WorkerScriptKind::Module,
+        );
+        server
+            .respond(
+                "/worker/await.mjs",
+                "200 OK",
+                "text/javascript",
+                r#"
+                const reject = await new Promise(resolve => {
+                    self.releaseEvaluation = resolve;
+                    postMessage('evaluating');
+                });
+                if (reject) throw self.rejectionReason;
+                export const value = 42;
+                "#,
+            )
+            .await;
+        assert_eq!(recv_post_json(&mut handle).await, r#""evaluating""#);
+        handle.post_message(serialize_test_string(command));
+        assert_eq!(recv_post_json(&mut handle).await, expected);
+        handle.terminate_and_join();
+        server.assert_no_more_requests();
+    }
+}
+
+#[tokio::test]
+async fn worker_dynamic_import_settles_in_module_evaluation_microtask_order() {
+    ensure_v8();
+    let mut server = ModuleSourceServer::start().await;
+    let mut handle = server.worker(
+        r#"
+        self.order = [];
+        import('./sync.mjs').then(() => postMessage(self.order));
+        "#
+        .into(),
+        WorkerScriptKind::Classic,
+    );
+    server
+        .respond(
+            "/worker/sync.mjs",
+            "200 OK",
+            "text/javascript",
+            r#"
+            queueMicrotask(() => {
+                self.order.push('first');
+                queueMicrotask(() => {
+                    self.order.push('second');
+                    queueMicrotask(() => self.order.push('third'));
+                });
+            });
+            "#,
+        )
+        .await;
+    assert_eq!(
+        recv_post_json(&mut handle).await,
+        r#"["first","second","third"]"#
+    );
+    handle.terminate_and_join();
+}
+
+#[tokio::test]
 async fn worker_module_map_shares_fetches_across_graphs_and_parent_edges() {
     ensure_v8();
     let mut server = ModuleSourceServer::start().await;
@@ -165,6 +245,7 @@ async fn worker_module_map_compiled_root_still_waits_for_shared_evaluation() {
         onmessage = event => {
             if (event.data === 'join') {
                 second = import('./await.mjs').then(ns => { ++resolutions; return ns; });
+                import('./joined.mjs');
                 postMessage('joined');
             } else if (event.data === 'probe') {
                 postMessage(['pending', resolutions]);
@@ -197,8 +278,15 @@ async fn worker_module_map_compiled_root_still_waits_for_shared_evaluation() {
     assert_eq!(recv_post_json(&mut handle).await, r#""evaluating""#);
     handle.post_message(serialize_test_string("join"));
     assert_eq!(recv_post_json(&mut handle).await, r#""joined""#);
-    // A separate message runs after the import queue has drained, so an early
-    // resolution cannot hide behind the acknowledgement's microtask ordering.
+    // The next import starts fetching only after the joined job was selected.
+    server
+        .respond(
+            "/worker/joined.mjs",
+            "200 OK",
+            "text/javascript",
+            "export {};",
+        )
+        .await;
     handle.post_message(serialize_test_string("probe"));
     assert_eq!(recv_post_json(&mut handle).await, r#"["pending",0]"#);
     handle.post_message(serialize_test_string("release"));
@@ -476,12 +564,13 @@ async fn worker_distinct_roots_and_direct_import_share_pending_dependency_evalua
 }
 
 #[tokio::test]
-async fn worker_close_releases_pending_module_rejection_handles() {
+async fn worker_close_preserves_the_original_dynamic_import_rejection() {
     ensure_v8();
     let mut server = ModuleSourceServer::start().await;
     let mut handle = server.worker(
         r#"
-        import('./close.mjs').catch(() => postMessage('unexpected callback after close'));
+        self.reason = { toString() { throw new Error('unexpected rejection coercion'); } };
+        import('./close.mjs').catch(reason => postMessage(reason === self.reason));
     "#
         .into(),
         WorkerScriptKind::Module,
@@ -494,13 +583,14 @@ async fn worker_close_releases_pending_module_rejection_handles() {
             r#"
         await fetch('./close-hold');
         self.close();
-        throw { toString() { throw new Error('unexpected coercion after close'); } };
+        throw self.reason;
     "#,
         )
         .await;
     server
         .respond("/worker/close-hold", "200 OK", "text/plain", "release")
         .await;
+    assert_eq!(recv_post_json(&mut handle).await, "true");
     while let Some(message) = timeout(TIMEOUT, handle.recv())
         .await
         .expect("closed worker should exit")
